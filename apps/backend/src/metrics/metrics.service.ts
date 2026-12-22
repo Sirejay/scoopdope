@@ -25,6 +25,9 @@ export class MetricsService {
   readonly recommendationsServedTotal: Counter;
   readonly activeUsersGauge: Gauge;
   readonly activeSessions: Gauge;
+  readonly pushNotificationsSentTotal: Counter;
+  readonly pushNotificationsFailedTotal: Counter;
+  readonly pushNotificationsRateLimitedTotal: Counter;
 
   constructor() {
     this.httpRequestsTotal = new Counter({
@@ -178,6 +181,25 @@ export class MetricsService {
       registers: [register],
     });
 
+    this.pushNotificationsSentTotal = new Counter({
+      name: 'push_notifications_sent_total',
+      help: 'Total push notifications successfully delivered',
+      registers: [register],
+    });
+
+    this.pushNotificationsFailedTotal = new Counter({
+      name: 'push_notifications_failed_total',
+      help: 'Total push notifications that failed permanently',
+      labelNames: ['reason'],
+      registers: [register],
+    });
+
+    this.pushNotificationsRateLimitedTotal = new Counter({
+      name: 'push_notifications_rate_limited_total',
+      help: 'Total push notification sends that hit a rate limit',
+      registers: [register],
+    });
+
     setInterval(() => {
       this.uptimeGauge.set(process.uptime());
     }, 15000);
@@ -296,5 +318,17 @@ export class MetricsService {
 
   decrementActiveSessions() {
     this.activeSessions.dec();
+  }
+
+  incrementPushSent() {
+    this.pushNotificationsSentTotal.inc();
+  }
+
+  incrementPushFailed(reason: string) {
+    this.pushNotificationsFailedTotal.inc({ reason });
+  }
+
+  incrementPushRateLimited() {
+    this.pushNotificationsRateLimitedTotal.inc();
   }
 }

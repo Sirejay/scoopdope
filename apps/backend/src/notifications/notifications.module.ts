@@ -13,11 +13,13 @@ import { NotificationsEvents } from './notifications.events';
 import { NotificationsGateway } from './notifications.gateway';
 import { EmailModule } from '../email/email.module';
 import { NotificationIdempotencyService } from './notification-idempotency.service';
+import { MetricsModule } from '../metrics/metrics.module';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Notification, PushSubscription, User]),
+    TypeOrmModule.forFeature([Notification, PushSubscription, PushNotificationQueue, User]),
     EmailModule,
+    MetricsModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       useFactory: (config: ConfigService) => ({
