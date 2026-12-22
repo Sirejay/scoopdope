@@ -124,3 +124,26 @@ export class AdminPrerequisitesController {
     return this.prereqService.validateGraph();
   }
 }
+
+@ApiTags('courses')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard)
+@Controller('courses')
+export class CoursePrerequisitesController {
+  constructor(private readonly prerequisitesService: PrerequisitesService) {}
+
+  @Get(':id/prerequisites')
+  @ApiOperation({ summary: 'Get prerequisites for a course with per-user completion status' })
+  @ApiResponse({ status: 400, description: 'Bad request' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Not found' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
+  @ApiResponse({ status: 500, description: 'Internal server error' })
+  async getPrerequisites(
+    @Param('id') courseId: string,
+    @Request() req: { user: { id: string } },
+  ) {
+    return this.prerequisitesService.getPrerequisiteStatus(courseId, req.user.id);
+  }
+}

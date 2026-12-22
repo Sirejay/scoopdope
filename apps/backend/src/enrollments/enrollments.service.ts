@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -254,18 +255,32 @@ export class EnrollmentsService {
       throw new ForbiddenException('Course is not open for enrollment');
     }
 
-    const existing = await this.repo.findOne({ where: { userId, courseId } });
+    const existing = await this.enrollmentRepository.findOne({ where: { userId, courseId } });
     if (existing) throw new ConflictException('Already enrolled in this course');
 
     // Enforce prerequisite courses before allowing enrollment. Instructors
     // configure prerequisites via the course prerequisites API; students must
     // have completed every prerequisite course first.
-    await this.prereqService.enforcePrerequisites(userId, courseId, adminOverride);
+    try {
+      await this.prereqService.enforcePrerequisites(userId, courseId, adminOverride);
+    } catch (err: unknown) {
+      if (err instanceof UnprocessableEntityException) {
+        const body = err.getResponse() as Record<string, unknown>;
+        const unmetCourses = (
+          (body.missingPrerequisites as Array<{ courseId: string; title: string | null }>) ?? []
+        ).map((p) => ({ id: p.courseId, title: p.title }));
+        throw new ForbiddenException({
+          message: 'Prerequisites not met',
+          unmetCourses,
+        });
+      }
+      throw err;
+    }
 
     // Freeze the course's current content version at enrollment time so the
     // learner stays on this version even if the instructor publishes a new one.
-    const enrollment = await this.repo.save(
-      this.repo.create({
+    const enrollment = await this.enrollmentRepository.save(
+      this.enrollmentRepository.create({
         userId,
         courseId,
         enrolledVersionNumber: course.version ?? null,
@@ -434,7 +449,7 @@ export class EnrollmentsService {
    * joined course's `difficultyLevel` is selected.
    */
   async getCompletedCourseLevels(userId: string): Promise<CourseLevel[]> {
-    const rows = await this.repo
+    const rows = await this.enrollmentRepository
       .createQueryBuilder('enrollment')
       .innerJoin('enrollment.course', 'course')
       .select('course.difficultyLevel', 'difficultyLevel')

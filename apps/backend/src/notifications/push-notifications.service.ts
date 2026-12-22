@@ -8,11 +8,13 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, IsNull, LessThanOrEqual } from 'typeorm';
 import * as webpush from 'web-push';
+import pRetry, { AbortError } from 'p-retry';
 import { PushSubscription } from './push-subscription.entity';
 import {
   PushNotificationQueue,
   PushQueueStatus,
 } from './push-notification-queue.entity';
+import { MetricsService } from '../metrics/metrics.service';
 
 /** Maximum delivery attempts before marking a job as permanently failed. */
 const MAX_ATTEMPTS = 4;
@@ -45,6 +47,7 @@ export class PushNotificationsService implements OnModuleInit, OnModuleDestroy {
     private pushSubscriptionRepo: Repository<PushSubscription>,
     @InjectRepository(PushNotificationQueue)
     private queueRepo: Repository<PushNotificationQueue>,
+    private readonly metrics: MetricsService,
   ) {
     const publicKey = this.configService.get<string>('vapid.publicKey');
     const privateKey = this.configService.get<string>('vapid.privateKey');
@@ -156,7 +159,10 @@ export class PushNotificationsService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Attempt to deliver a single queued job.
-   * On failure, schedules the next retry or marks the job as permanently failed.
+   *
+   * pRetry handles transient within-process failures (up to 5 sub-retries),
+   * including 429 rate-limit back-off.  The outer persistent-queue retry via
+   * RETRY_DELAYS_SECONDS continues to handle cross-process restart recovery.
    */
   private async deliverJob(
     job: PushNotificationQueue,
@@ -181,11 +187,70 @@ export class PushNotificationsService implements OnModuleInit, OnModuleDestroy {
     job.attempts += 1;
 
     try {
-      await webpush.sendNotification(
-        { endpoint: sub.endpoint, keys: sub.keys },
-        job.payload,
+      await pRetry(
+        async () => {
+          try {
+            await webpush.sendNotification(
+              { endpoint: sub!.endpoint, keys: sub!.keys },
+              job.payload,
+            );
+          } catch (err: unknown) {
+            const statusCode =
+              err instanceof Error && 'statusCode' in err
+                ? Number((err as any).statusCode)
+                : undefined;
+
+            // DeviceNotRegistered equivalent for Web Push: 410 Gone or 404
+            if (statusCode === 410 || statusCode === 404) {
+              this.logger.log(
+                `Removing expired push subscription for user ${job.userId}: ${sub!.endpoint}`,
+              );
+              await this.pushSubscriptionRepo.remove(sub!);
+              await this.queueRepo.update(job.id, {
+                status: PushQueueStatus.FAILED,
+                attempts: job.attempts,
+                lastError: `Subscription expired (HTTP ${statusCode})`,
+                nextRetryAt: null,
+              });
+              this.metrics.incrementPushFailed('expired');
+              throw new AbortError(`Subscription expired: ${statusCode}`);
+            }
+
+            // Rate-limited: use Retry-After header if present
+            if (statusCode === 429) {
+              this.metrics.incrementPushRateLimited();
+              const retryAfterMs =
+                err instanceof Error && 'headers' in err
+                  ? (Number(((err as any).headers ?? {})['retry-after'] ?? 0) * 1000) || undefined
+                  : undefined;
+              const pRetryError = new Error((err as Error).message);
+              (pRetryError as any).retryAfterMs = retryAfterMs;
+              throw pRetryError;
+            }
+
+            throw err;
+          }
+        },
+        {
+          retries: 5,
+          minTimeout: 1000,
+          factor: 2,
+          randomize: true,
+          onFailedAttempt: (error) => {
+            const retryAfterMs = (error as any).retryAfterMs as number | undefined;
+            if (retryAfterMs && retryAfterMs > 0) {
+              // Override the next delay with the server-specified Retry-After
+              (error as any).minTimeout = retryAfterMs;
+            }
+            this.logger.warn(
+              `Push send attempt ${error.attemptNumber} failed for user ${job.userId}: ${error.message}. Retries left: ${error.retriesLeft}`,
+            );
+          },
+        },
       );
 
+      // pRetry succeeded
+      this.metrics.incrementPushSent();
       await this.queueRepo.update(job.id, {
         status: PushQueueStatus.SENT,
         attempts: job.attempts,
@@ -197,23 +262,12 @@ export class PushNotificationsService implements OnModuleInit, OnModuleDestroy {
         `Push delivered to user ${job.userId} (attempt ${job.attempts})`,
       );
     } catch (error: unknown) {
-      const statusCode =
-        error instanceof Error && 'statusCode' in error
-          ? Number((error as any).statusCode)
-          : undefined;
-
-      // Expired or unregistered endpoints — remove the subscription and cancel the job
-      if (statusCode === 410 || statusCode === 404) {
+      // AbortError means the subscription was expired and already cleaned up
+      // inside the pRetry callback — just log and return.
+      if (error instanceof AbortError) {
         this.logger.log(
-          `Removing expired push subscription for user ${job.userId}: ${sub.endpoint}`,
+          `Push job ${job.id} aborted (expired subscription) for user ${job.userId}.`,
         );
-        await this.pushSubscriptionRepo.remove(sub);
-        await this.queueRepo.update(job.id, {
-          status: PushQueueStatus.FAILED,
-          attempts: job.attempts,
-          lastError: `Subscription expired (HTTP ${statusCode})`,
-          nextRetryAt: null,
-        });
         return;
       }
 
@@ -231,6 +285,7 @@ export class PushNotificationsService implements OnModuleInit, OnModuleDestroy {
           lastError: message,
           nextRetryAt: null,
         });
+        this.metrics.incrementPushFailed('error');
         this.logger.error(
           `Push notification permanently failed for user ${job.userId} after ${job.attempts} attempts.`,
         );

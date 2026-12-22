@@ -109,6 +109,37 @@ export class LeaderboardService {
     return { optOut: user?.leaderboardOptOut ?? false };
   }
 
+  /**
+   * Returns the requesting user's own rank, value, and opt-out status
+   * across all three daily metrics. Visible only to the user themselves.
+   */
+  async getMyRank(userId: string): Promise<{
+    optOut: boolean;
+    rankings: { metric: string; rank: number | null; value: number }[];
+  }> {
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    const optOut = user?.leaderboardOptOut ?? false;
+
+    const metrics: Array<LeaderboardMetric> = [
+      'completion_rate',
+      'study_hours',
+      'courses_completed',
+    ];
+
+    const rankings = await Promise.all(
+      metrics.map(async (metric) => {
+        const result = await this.getDailyLeaderboard(metric, userId);
+        return {
+          metric,
+          rank: result.currentUser?.rank ?? null,
+          value: result.currentUser?.value ?? 0,
+        };
+      }),
+    );
+
+    return { optOut, rankings };
+  }
+
   private metricValue(row: MetricRow, metric: LeaderboardMetric): number {
     if (metric === 'study_hours') return Number(row.studyHours.toFixed(2));
     if (metric === 'courses_completed') return row.coursesCompleted;
@@ -160,7 +191,7 @@ export class LeaderboardService {
     this.metricsService.incrementCacheMiss('leaderboard');
 
     const users = await this.userRepo.find({
-      where: {},
+      where: { leaderboardOptOut: false },
       order: { createdAt: 'DESC' },
     });
 

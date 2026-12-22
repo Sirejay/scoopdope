@@ -36,4 +36,10 @@ export class LeaderboardsController {
   ) {
     return this.leaderboardService.setLeaderboardOptOut(user.id, preference.optOut);
   }
+
+  @Get('me')
+  @ApiOperation({ summary: "Get the requesting user's own leaderboard rank across all metrics" })
+  getMyRank(@CurrentUser() user: { id: string }) {
+    return this.leaderboardService.getMyRank(user.id);
+  }
 }
